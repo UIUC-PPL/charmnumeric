@@ -1574,12 +1574,7 @@ def _matmul_blas(self, other):
         )
 
     if self.ndims == 1 and other.ndims == 2:
-        # vecmat: x @ A == A.T @ x
-        if self.shape[0] != other.shape[0]:
-            raise ValueError(
-                f"Shape mismatch for vecmat: ({self.shape[0]},) @ {other.shape}"
-            )
-        return _matvec(_cached_transpose(other), self)
+        return _vecmat(self, other)
 
     if self.ndims != 2:
         raise ValueError(f"matmul requires a 2D matrix, got {self.ndims}D")
@@ -1610,7 +1605,12 @@ def _matvec(mat_obj, vec):
 
     if not isinstance(vec, (Array, ArrayView)):
         raise ValueError("matvec requires an Array vector")
-    mat_obj, vec = _unstrided(mat_obj), _unstrided(vec)
+    # a 2-D row step is read in place (leading dimension * step); other steps copy
+    if not (isinstance(mat_obj, ArrayView) and mat_obj.ndims == 2
+            and mat_obj.region.step[1] == 1
+            and mat_obj._root_parent.shape[1] * mat_obj.region.step[0] <= _MAX_DIM):
+        mat_obj = _unstrided(mat_obj)
+    vec = _unstrided(vec)
 
     if vec.ndims == 2 and vec.shape[1] == 1:
         temp = create_array((vec.shape[0],), dtype=vec.dtype)
@@ -1646,6 +1646,23 @@ def _matvec(mat_obj, vec):
         operation=ArrayOperation.matmul,
         shape=(mat_rows,),
         dtype=_result_dtype(mat_obj, vec),
+    )
+
+
+def _vecmat(vec, mat):
+    """vec @ mat for a 2-D mat: MATMUL with the transpose flag, no transposed copy."""
+    if not (isinstance(mat, ArrayView) and all(st == 1 for st in mat.region.step)):
+        mat = _unstrided(mat)
+    vec = _unstrided(vec)
+    if mat.shape[0] != vec.shape[0]:
+        raise ValueError(f"Shape mismatch for vecmat: ({vec.shape[0]},) @ {mat.shape}")
+    return nonfusible_op(
+        mat,
+        vec,
+        1,
+        operation=ArrayOperation.matmul,
+        shape=(mat.shape[1],),
+        dtype=_result_dtype(mat, vec),
     )
 
 
@@ -1773,26 +1790,6 @@ def _transpose_method(self, *axes):
     if len(axes) == 1 and not isinstance(axes[0], numbers.Integral):
         return _transpose_view(self, axes[0])
     return _transpose_view(self, axes)
-
-
-_TRANSPOSE_CACHE_MAX = 4
-
-
-def _cached_transpose(x):
-    """Internal transpose for vecmat; cached until the root array is written."""
-
-    _fresh(x)  # a refresh clears the cache (_wrote)
-    root = x._root_parent if isinstance(x, ArrayView) else x
-    cache = root.__dict__.setdefault("_transpose_cache", {})
-    region = x.region
-    key = (tuple(region.start), tuple(region.stop), tuple(region.step))
-    hit = cache.get(key)
-    if hit is None:
-        hit = _transpose(x)
-        if len(cache) >= _TRANSPOSE_CACHE_MAX:
-            cache.pop(next(iter(cache)))
-        cache[key] = hit
-    return hit
 
 
 class _ArrayMethods(object):
@@ -2388,7 +2385,6 @@ def _fresh_operands(operands):
 def _wrote(root):
     """Bookkeeping after an in-place write of the Array ``root``."""
     d = root.__dict__
-    d.pop("_transpose_cache", None)
     d.pop("_rank_cache", None)
     d.pop("_drop", None)
     d.pop("_iota_recipe", None)

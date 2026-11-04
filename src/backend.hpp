@@ -116,6 +116,19 @@ inline int matmul_drop_dim(ASTNode* root, int idx) {
     return drop_dim_3d(*r, want_rows, want_cols);
 }
 
+/// MATMUL with a third operand 1: res = mat^T @ vec (vector along the matrix rows).
+inline bool matmul_trans(ASTNode* root) {
+    return root->operands.size() >= 3 && root->operands[2]->is_scalar &&
+           root->operands[2]->scalar == 1.0;
+}
+
+/// Result indices [k_lo, k_hi) of the rows rs, rs + st, ... (< re) that lie in [lo, hi).
+inline void stepped_rows(int rs, int re, int st, int lo, int hi, int& k_lo, int& k_hi) {
+    auto up = [st](int64_t a) { return a <= 0 ? 0 : (int)((a + st - 1) / st); };
+    k_lo = up((int64_t)std::max(lo, rs) - rs);
+    k_hi = std::max(k_lo, up((int64_t)std::min(hi, re) - rs));
+}
+
 /// Order of the frees into the caches (least recently freed is evicted first).
 inline std::atomic<uint64_t>& cache_clock() {
     static std::atomic<uint64_t> c{0};

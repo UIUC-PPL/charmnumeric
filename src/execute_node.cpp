@@ -220,11 +220,12 @@ void ArrayDAGGroup::execute_node_nd(DAGNode* node, PartitionImpl<N>* partition, 
                         int local_cols = mat->region.size(1);
 
                         // Extract slice regions if present
-                        int mat_rs = 0, mat_re = mat->global_shape[0];
+                        int mat_rs = 0, mat_re = mat->global_shape[0], mat_rst = 1;
                         int mat_cs = 0, mat_ce = mat->global_shape[1];
                         if (ast_node->operand_regions.size() >= 2) {
                             auto* mr = static_cast<ArrayRegion<2>*>(ast_node->operand_regions[0]);
                             mat_rs = mr->start[0]; mat_re = mr->stop[0];
+                            mat_rst = std::max(1, mr->step[0]);
                             mat_cs = mr->start[1]; mat_ce = mr->stop[1];
                         }
 
@@ -235,12 +236,16 @@ void ArrayDAGGroup::execute_node_nd(DAGNode* node, PartitionImpl<N>* partition, 
 
                         // Compute row/col overlap with local tile
                         auto mat_chare = mat_decomp.chare_region_global(nd_idx);
-                        int row_lo = std::max(mat_chare.start[0], mat_rs);
-                        int row_hi = std::min(mat_chare.stop[0], mat_re);
+                        // selected rows mat_rs + k * mat_rst, k in [result_lo, result_hi)
+                        int result_lo, result_hi;
+                        stepped_rows(mat_rs, mat_re, mat_rst, mat_chare.start[0],
+                                     mat_chare.stop[0], result_lo, result_hi);
+                        int row_lo = mat_rs + result_lo * mat_rst;
                         int col_lo = std::max(mat_chare.start[1], mat_cs);
                         int col_hi = std::min(mat_chare.stop[1], mat_ce);
-                        int sub_rows = row_hi - row_lo;
+                        int sub_rows = result_hi - result_lo;
                         int sub_cols = col_hi - col_lo;
+                        int64_t row_ld = (int64_t)local_cols * mat_rst;
                         int row_offset = row_lo - mat_chare.start[0];
                         int col_offset = col_lo - mat_chare.start[1];
 
@@ -268,9 +273,16 @@ void ArrayDAGGroup::execute_node_nd(DAGNode* node, PartitionImpl<N>* partition, 
                             continue;
                         }
 
-                        int slice_rows = mat_re - mat_rs;
+                        // trans: res = mat^T @ vec, one partial per column of this block
+                        bool trans = matmul_trans(ast_node);
+                        int slice_rows = (mat_re - mat_rs + mat_rst - 1) / mat_rst;
+                        if (trans) {
+                            slice_rows = mat_ce - mat_cs;
+                            result_lo = col_lo - mat_cs;
+                            result_hi = col_hi - mat_cs;
+                        }
                         std::array<int, N> out_start = {}, out_stop, out_step, out_gs;
-                        out_stop[0] = sub_rows; out_step[0] = 1; out_gs[0] = slice_rows;
+                        out_stop[0] = result_hi - result_lo; out_step[0] = 1; out_gs[0] = slice_rows;
                         out_stop[1] = 1; out_step[1] = 1; out_gs[1] = 1;
                         ArrayRegion<N> out_region(out_start, out_stop, out_step);
                         ArrayDecomp<N> out_decomp = array_meta[result_name].decomp<N>();
@@ -279,17 +291,31 @@ void ArrayDAGGroup::execute_node_nd(DAGNode* node, PartitionImpl<N>* partition, 
 
                         int actual_cols = std::min(sub_cols, vec_len);
 #ifdef USE_KOKKOS
-                        local_gemv<T>(CT_COMPUTE_EXEC(partition),
-                                      static_cast<T*>(mat->device_data_ptr()) +
-                                          (int64_t)row_offset * local_cols + col_offset,
-                                      local_cols, sub_rows, actual_cols, vec_data,
-                                      static_cast<T*>(result->device_data_ptr()));
+                        if (trans)
+                            local_gemv_t<T>(CT_COMPUTE_EXEC(partition),
+                                            static_cast<T*>(mat->device_data_ptr()) +
+                                                (int64_t)row_offset * local_cols + col_offset,
+                                            row_ld, std::min(sub_rows, vec_len), sub_cols,
+                                            vec_data, static_cast<T*>(result->device_data_ptr()));
+                        else
+                            local_gemv<T>(CT_COMPUTE_EXEC(partition),
+                                          static_cast<T*>(mat->device_data_ptr()) +
+                                              (int64_t)row_offset * local_cols + col_offset,
+                                          (int)row_ld, sub_rows, actual_cols, vec_data,
+                                          static_cast<T*>(result->device_data_ptr()));
                         CT_KOKKOS_FENCE();
 #else
-                        eigen_gemv_sub(static_cast<T*>(mat->data_ptr()), local_cols,
-                                       row_offset, col_offset,
-                                       sub_rows, actual_cols,
-                                       vec_data, static_cast<T*>(result->data_ptr()));
+                        if (trans)
+                            eigen_gemv_t_sub(static_cast<T*>(mat->data_ptr()) +
+                                                 (int64_t)row_offset * local_cols + col_offset,
+                                             row_ld, std::min(sub_rows, vec_len), sub_cols,
+                                             vec_data, static_cast<T*>(result->data_ptr()));
+                        else
+                            eigen_gemv_sub(static_cast<T*>(mat->data_ptr()) +
+                                               (int64_t)row_offset * local_cols,
+                                           (int)row_ld, 0, col_offset,
+                                           sub_rows, actual_cols,
+                                           vec_data, static_cast<T*>(result->data_ptr()));
 #endif
 #ifdef USE_NVIDIA
                         // the result is packed on the comm stream; the vector is freed
@@ -310,8 +336,6 @@ void ArrayDAGGroup::execute_node_nd(DAGNode* node, PartitionImpl<N>* partition, 
 
 
                             // result_lo/hi in result-local space (0-based)
-                            int result_lo = row_lo - mat_rs;
-                            int result_hi = row_hi - mat_rs;
                             // Translate to global for chare index computation
                             auto res_meta = dag_group->array_meta.find(result_name);
                             int res_offset = (res_meta != dag_group->array_meta.end())
@@ -578,7 +602,7 @@ void ArrayDAGGroup::execute_node_nd(DAGNode* node, PartitionImpl<N>* partition, 
                                 slice_rows = mr->stop[rd] - mr->start[rd];
                             } else {
                                 auto* mr = static_cast<ArrayRegion<2>*>(ast_node->operand_regions[0]);
-                                slice_rows = mr->stop[0] - mr->start[0];
+                                slice_rows = matmul_trans(ast_node) ? mr->size(1) : mr->size(0);
                             }
                         } else {
                             // Fallback: use matrix global rows

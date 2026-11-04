@@ -382,6 +382,84 @@ inline void local_gemv(const Exec& exec, const T* mat, int ld, int rows, int col
 }
 #endif
 
+#ifdef USE_KOKKOS
+/// Partial column sums for local_gemv_t: item k * cols + c sums rows [k * len, (k + 1) * len)
+/// of column c (consecutive items read consecutive columns).
+template <typename T, typename Acc>
+struct GemvTFunctor {
+    const T* mat;
+    int64_t ld;
+    int rows, cols, chunks, len;
+    const T* vec;
+    Acc* tmp;
+    T* res;
+
+    KOKKOS_INLINE_FUNCTION void operator()(const int64_t i) const {
+        int k = (int)(i / cols), c = (int)(i % cols);
+        int r1 = (k + 1) * len < rows ? (k + 1) * len : rows;
+        Acc s = Acc(0);
+        for (int r = k * len; r < r1; ++r)
+            s += static_cast<Acc>(mat[r * ld + c]) * static_cast<Acc>(vec[r]);
+        if (chunks == 1)
+            res[c] = static_cast<T>(s);
+        else
+            tmp[i] = s;
+    }
+};
+
+template <typename T, typename Acc>
+struct GemvTJoinFunctor {
+    const Acc* tmp;
+    int cols, chunks;
+    T* res;
+
+    KOKKOS_INLINE_FUNCTION void operator()(const int64_t c) const {
+        Acc s = Acc(0);
+        for (int k = 0; k < chunks; ++k)
+            s += tmp[(int64_t)k * cols + c];
+        res[c] = static_cast<T>(s);
+    }
+};
+
+/// Row-major res[cols] = mat[rows x cols]^T * vec (device pointers, row stride ld); stream
+/// ordering as local_gemv.
+template <typename T, typename Exec>
+inline void local_gemv_t(const Exec& exec, const T* mat, int64_t ld, int rows, int cols,
+                         const T* vec, T* res) {
+    if (cols <= 0)
+        return;
+    using Acc = std::conditional_t<std::is_same_v<T, float>, double, T>;
+#ifdef USE_NVIDIA
+    ct_after_default(exec.cuda_stream());
+#else
+    Kokkos::DefaultExecutionSpace().fence("ct_gemv_t inputs");
+#endif
+    // enough items to fill the device, at least 64 rows per item
+    int chunks = (int)std::max<int64_t>(
+        1, std::min<int64_t>((rows + 63) / 64, (1 << 18) / std::max(1, cols)));
+    int len = (rows + chunks - 1) / chunks;
+    chunks = std::max(1, (rows + len - 1) / len);
+    Acc* tmp = chunks > 1 ? static_cast<Acc*>(comm_alloc((int64_t)chunks * cols * sizeof(Acc)))
+                          : nullptr;
+    Kokkos::parallel_for(
+        "ct_gemv_t",
+        Kokkos::RangePolicy<Exec, Kokkos::IndexType<int64_t>>(exec, 0, (int64_t)chunks * cols),
+        GemvTFunctor<T, Acc>{mat, ld, rows, cols, chunks, len, vec, tmp, res});
+    if (chunks > 1)
+        Kokkos::parallel_for(
+            "ct_gemv_t_join",
+            Kokkos::RangePolicy<Exec, Kokkos::IndexType<int64_t>>(exec, 0, (int64_t)cols),
+            GemvTJoinFunctor<T, Acc>{tmp, cols, chunks, res});
+#ifdef USE_NVIDIA
+    comm_free_after(exec.cuda_stream(), tmp);
+#else
+    exec.fence("ct_gemv_t");
+    if (tmp)
+        comm_free(tmp);
+#endif
+}
+#endif
+
 /// SUMMA panel update: C[c_row:c_row+a_rows, c_col:c_col+b_cols] +=
 ///   A[:, a_col_off:a_col_off+k_size] * B[b_row_off:b_row_off+k_size, :].
 /// A is a_rows x a_k_size, B is b_k_size x b_cols, C is c_rows x c_cols, all row-major.
@@ -436,6 +514,18 @@ inline void eigen_gemv_sub(T* mat_data, int full_local_cols,
     Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>> vec(vec_data, sub_cols);
     Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>> res(res_data, sub_rows);
     res.noalias() = sub_mat * vec;
+}
+
+/// res[sub_cols] = sub-matrix^T * vec; mat_data points at the sub-matrix, row stride ld.
+template <typename T>
+inline void eigen_gemv_t_sub(T* mat_data, int64_t ld, int sub_rows, int sub_cols, T* vec_data,
+                             T* res_data) {
+    typedef Eigen::Stride<Eigen::Dynamic, 1> RowStride;
+    Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>, 0, RowStride>
+        sub_mat(mat_data, sub_rows, sub_cols, RowStride(ld, 1));
+    Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>> vec(vec_data, sub_rows);
+    Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>> res(res_data, sub_cols);
+    res.noalias() = sub_mat.transpose() * vec;
 }
 
 /// Eigen-based gemv on a 2D sub-matrix extracted from a 3D tile.
