@@ -455,7 +455,7 @@ void ArrayDAGExecutorND<N>::execute_matmul_node(DAGNode* node) {
         // Extract slice regions if present
         int mat_rs = 0, mat_re = mat_global_rows, mat_rst = 1;
         int mat_cs = 0, mat_ce = mat_global_cols;
-        int vec_s = 0, vec_e = mat_ce - mat_cs; // default: full range
+        int vec_s = 0, vec_e = matmul_trans(matmul_root) ? mat_re - mat_rs : mat_ce - mat_cs;
         if (matmul_root->operand_regions.size() >= 2) {
             auto* mat_region = static_cast<ArrayRegion<2>*>(matmul_root->operand_regions[0]);
             auto* vec_region = static_cast<ArrayRegion<1>*>(matmul_root->operand_regions[1]);

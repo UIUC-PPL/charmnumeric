@@ -153,7 +153,7 @@ Bit-exact NumPy mirror of `src/creation_kernels.hpp` (Philox4x32-10, software lo
 ### `backend_internal.hpp` — Compute kernels & helpers (491 lines)
 | Symbol | Line | Description |
 |--------|------|-------------|
-| `eigen_gemv/gemv_sub/gemv_sub_3d()` | 15/28/48 | Eigen GEMV kernels |
+| `eigen_gemv/gemv_sub/gemv_t_sub/gemv_sub_3d()` | 15/28/48 | Eigen GEMV kernels |
 | `eigen_dot()` | 88 | Dot product |
 | `eigen_gemm/gemm_sub()` | 98/114 | Eigen GEMM kernels |
 | `ct_min_tile()` | 151 | Min tile by dimension |

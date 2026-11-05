@@ -437,7 +437,7 @@ inline void local_gemv_t(const Exec& exec, const T* mat, int64_t ld, int rows, i
     // enough items to fill the device, at least 64 rows per item
     int chunks = (int)std::max<int64_t>(
         1, std::min<int64_t>((rows + 63) / 64, (1 << 18) / std::max(1, cols)));
-    int len = (rows + chunks - 1) / chunks;
+    int len = std::max(1, (rows + chunks - 1) / chunks); // rows <= 0: res is zero-filled
     chunks = std::max(1, (rows + len - 1) / len);
     Acc* tmp = chunks > 1 ? static_cast<Acc*>(comm_alloc((int64_t)chunks * cols * sizeof(Acc)))
                           : nullptr;
