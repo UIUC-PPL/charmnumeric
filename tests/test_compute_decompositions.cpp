@@ -575,6 +575,24 @@ void test_chare_home_pe_balance() {
     }
 }
 
+void test_chare_home_pe_vector_with_matrix_rows() {
+    std::cout << "=== test_chare_home_pe_vector_with_matrix_rows ===" << std::endl;
+    for (int pes : {1, 2, 3, 4, 6, 8, 12, 16, 64}) {
+        std::vector<int> load(pes, 0);
+        for (int i = 0; i < 4 * pes; ++i) {
+            int v[1] = {i}, m[2] = {i, 0};
+            std::ostringstream label;
+            label << "vector chare " << i << " with matrix chare (" << i << ",0) on " << pes;
+            expect_eq(label.str(), chare_home_pe(1, v, pes), chare_home_pe(2, m, pes));
+            if (i < pes)
+                load[chare_home_pe(1, v, pes)]++;
+        }
+        std::ostringstream label;
+        label << "first " << pes << " vector chares on " << pes << " PEs";
+        expect_eq(label.str(), *std::max_element(load.begin(), load.end()), 1);
+    }
+}
+
 void test_misaligned_after_flush_takes_source_tile() {
     std::cout << "=== test_misaligned_after_flush_takes_source_tile ===" << std::endl;
 
@@ -1204,6 +1222,7 @@ int main() {
         test_transpose_result_aligned_to_source_tiles();
         test_balanced_tiles();
         test_chare_home_pe_balance();
+        test_chare_home_pe_vector_with_matrix_rows();
         test_misaligned_after_flush_takes_source_tile();
         test_reduce_operands_share_layout();
         test_small_class_member_keeps_own_tile();

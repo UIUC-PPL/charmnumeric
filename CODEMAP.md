@@ -183,7 +183,7 @@ Bit-exact NumPy mirror of `src/creation_kernels.hpp` (Philox4x32-10, software lo
 | `ArrayDecomp<N>` | 294 | Tile decomposition — `default_decomp()`:303, `offset_decomp()`:312, `to_global/local()`:322/339, `num_chares()`:350, `chare_region_global/local()`:360/371 |
 | `MemRef<N,T>` | 407 | MLIR memref descriptor (allocated, aligned, offset, sizes, strides) |
 | `ChareIndex<N>` | — | N-D chare array index |
-| `chare_home_pe()` | 454 | Home PE of a chare (`PartitionMap`): for 2^m PEs a GF(2)-linear map of the index bits, so aligned boxes (2x2, 4x4, 4x1, 2x2x2, ...) spread evenly; other PE counts a linear map with strides coprime to the PE count; 1-D round robin |
+| `chare_home_pe()` | 472 | Home PE of a chare (`PartitionMap`): for 2^m PEs a GF(2)-linear map of the index bits, so aligned boxes (2x2, 4x4, 4x1, 2x2x2, ...) spread evenly; other PE counts a linear map with strides coprime to the PE count; 1-D chare i on the PE of 2-D chare (i, 0), so a vector tiled like a matrix's rows sits on its rows' PE (a permutation of `i mod P`: still balanced, but neighbouring 1-D chares are no longer on one node) |
 
 ### `opcodes.hpp` — Operation codes
 | Symbol | Line | Description |
@@ -287,6 +287,7 @@ Started from `set_proxies`, off the CCS-ready path: rank 0 of each process expor
 | `test_strided_copy_reduces_tile_and_sets_offset()` | 377 | Stride-2 access regression: tile reduction and absolute offset lifting |
 | `test_balanced_tiles()` | 453 | `balanced_tile`: 1100^3 on 4 PEs -> 560, 10000^2 -> 2528; powers of two kept unless 20% better (800^3, (2555,160,240)) and on 1 PE |
 | `test_chare_home_pe_balance()` | 475 | `chare_home_pe` spreads 2x2, 4x4, 4x1, 2x2x2, ... chare boxes evenly on 4 and 8 PEs, and thin boxes over all of 3, 6 or 12 PEs |
+| `test_chare_home_pe_vector_with_matrix_rows()` | 578 | 1-D chare i and 2-D chare (i, 0) share a PE, and P consecutive 1-D chares use P distinct PEs, for 1..64 PEs |
 | `test_misaligned_after_flush_takes_source_tile()` | 518 | A result read through shifted views of an earlier DAG's array gets that array's tile and the view offset |
 | `test_reduce_operands_share_layout()` | 542 | A new REDUCE operand takes the other operand's tile and offset |
 | `test_small_class_member_keeps_own_tile()` | 571 | A (160,365,240) array written into a slice of a (1120,365,240) one keeps its own tile |
