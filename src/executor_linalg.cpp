@@ -2809,10 +2809,112 @@ void lu_k_put(PartitionImpl<N>* p, T* dst, int64_t di, int64_t dj, const S* src,
     });
 }
 
+#ifdef USE_NVIDIA
+// Row interchanges as one permutation: a thread per column doing the npiv swaps one after the
+// other reads with a stride of lda across a warp and takes milliseconds per panel step. Instead
+// one block works out which row ends up where (at most 2 npiv rows move), then the moved rows of
+// every column are gathered into a buffer and written back, consecutive rows by consecutive
+// threads.
+constexpr int LU_SWAP_MAX = 1024; // npiv limit of lu_swap_perm (shared memory)
+
+/// rows[s] receives what was in row src[s] (s < *count): slot s < npiv is row top + s, the
+/// others are the distinct targets below the panel's rows.
+__global__ void lu_swap_perm(const int64_t* piv, int npiv, int64_t top, int64_t* rows,
+                             int64_t* src, int* count) {
+    __shared__ int64_t q[LU_SWAP_MAX];
+    __shared__ int first[LU_SWAP_MAX], slot[LU_SWAP_MAX];
+    __shared__ int64_t srow[2 * LU_SWAP_MAX];
+    __shared__ int content[2 * LU_SWAP_MAX];
+    __shared__ int nslot;
+    for (int t = threadIdx.x; t < npiv; t += blockDim.x)
+        q[t] = top + piv[t] - 1;
+    __syncthreads();
+    for (int t = threadIdx.x; t < npiv; t += blockDim.x) {
+        int f = t;
+        if (q[t] >= top + npiv)
+            for (int j = 0; j < t; ++j)
+                if (q[j] == q[t]) {
+                    f = j;
+                    break;
+                }
+        first[t] = f;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int ns = npiv;
+        for (int t = 0; t < npiv; ++t) {
+            if (q[t] < top + npiv)
+                slot[t] = static_cast<int>(q[t] - top);
+            else if (first[t] == t) {
+                slot[t] = ns;
+                srow[ns++] = q[t];
+            } else
+                slot[t] = slot[first[t]];
+        }
+        nslot = ns;
+    }
+    __syncthreads();
+    for (int s = threadIdx.x; s < nslot; s += blockDim.x) {
+        content[s] = s;
+        if (s < npiv)
+            srow[s] = top + s;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+        for (int t = 0; t < npiv; ++t) {
+            int a = content[t];
+            content[t] = content[slot[t]];
+            content[slot[t]] = a;
+        }
+    __syncthreads();
+    for (int s = threadIdx.x; s < nslot; s += blockDim.x) {
+        rows[s] = srow[s];
+        src[s] = srow[content[s]];
+    }
+    if (threadIdx.x == 0)
+        *count = nslot;
+}
+
+/// buf[s + j r] = A[src[s] + j lda] (gather) or A[rows[s] + j lda] = buf[s + j r] (scatter).
+template <typename T>
+__global__ void lu_swap_move(T* A, int64_t lda, int64_t ncols, const int64_t* rows,
+                             const int64_t* src, const int* count, T* buf, int r, bool gather) {
+    int n = *count;
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= n)
+        return;
+    for (int64_t j = blockIdx.y; j < ncols; j += gridDim.y) {
+        if (gather)
+            buf[s + j * r] = A[src[s] + j * lda];
+        else
+            A[rows[s] + j * lda] = buf[s + j * r];
+    }
+}
+#endif
+
 /// Row interchanges top + i <-> top + piv[i] - 1, in order, on each of ncols columns.
 template <int N, typename T>
 void lu_k_laswp(PartitionImpl<N>* p, T* A, int64_t lda, int64_t ncols, int64_t top,
                 const int64_t* piv, int npiv) {
+#ifdef USE_NVIDIA
+    if (ncols > 0 && npiv > 0 && npiv <= LU_SWAP_MAX) {
+        cudaStream_t st = p->compute_stream_raw;
+        int r = 2 * npiv;
+        int64_t idx = (2 * static_cast<int64_t>(r) * 8 + 64 + 255) / 256 * 256;
+        char* ws = lu_alloc(p, idx + static_cast<int64_t>(r) * ncols * sizeof(T));
+        int64_t* rows = reinterpret_cast<int64_t*>(ws);
+        int64_t* src = rows + r;
+        int* count = reinterpret_cast<int*>(src + r);
+        T* buf = reinterpret_cast<T*>(ws + idx);
+        lu_swap_perm<<<1, 512, 0, st>>>(piv, npiv, top, rows, src, count);
+        dim3 grid((r + 127) / 128, static_cast<unsigned>(std::min<int64_t>(ncols, 32768)));
+        lu_swap_move<T><<<grid, 128, 0, st>>>(A, lda, ncols, rows, src, count, buf, r, true);
+        lu_swap_move<T><<<grid, 128, 0, st>>>(A, lda, ncols, rows, src, count, buf, r, false);
+        CT_CUDA_CHECK(cudaGetLastError());
+        lu_release(p, ws);
+        return;
+    }
+#endif
     lu_for(p, ncols, LU_LAMBDA(int64_t j) {
         T* c = A + j * lda;
         for (int i = 0; i < npiv; ++i) {
