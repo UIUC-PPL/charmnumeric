@@ -2649,10 +2649,12 @@ static bool la_lu_geometry(const LaSpec& s, ArrayDAGGroup* g, LaLu& L) {
         return false;
     L.Q = static_cast<int>(L.wpe.size());
     static const int pph = la_lu_env("CNUM_LA_LU_PPH", 0); // test: workers per pretend host
+    const bool topo = CmiNumPhysicalNodes() > 0;
     for (int w = 0; w < L.Q; ++w) {
         if (L.wpe[w] == CkMyPe())
             L.me = w;
-        L.whost.push_back(pph > 0 ? w / pph : CmiPhysicalNodeID(L.wpe[w]));
+        L.whost.push_back(pph > 0 ? w / pph
+                          : topo ? CmiPhysicalNodeID(L.wpe[w]) : CmiNodeOf(L.wpe[w]));
     }
     bool rhs = s.op == LA_SOLVE || s.op == LA_SOLVE_TRIANGULAR;
     L.nrhs = rhs ? s.in[1].cols() : s.op == LA_INV ? L.n : 0;
