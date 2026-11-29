@@ -2555,6 +2555,7 @@ enum LaLuKind : int { LU_A = 16, LU_B, LU_PANEL, LU_Y, LU_Z, LU_X, LU_POKE };
 struct LaLuBlob {
     char* buf = nullptr;
     bool comm = false;          // buf is the one received message
+    bool fwd = false;           // ... and was forwarded (on the comm stream)
     int64_t got = 0, total = 0; // 8-byte words
 };
 
@@ -2564,6 +2565,7 @@ struct LaLu {
     bool tri = false, up = false, unit = false; // solve_triangular: W's triangle, unit diagonal
     std::vector<int> wpe; // worker w: its PE and chare
     std::vector<std::array<int, 2>> wci;
+    std::vector<int> whost; // worker w: its host
     char* W = nullptr;
     char* B = nullptr;
     char* diag = nullptr;    // worker 0 of det/slogdet: diagonal of U
@@ -2646,9 +2648,14 @@ static bool la_lu_geometry(const LaSpec& s, ArrayDAGGroup* g, LaLu& L) {
     if (L.wpe.empty())
         return false;
     L.Q = static_cast<int>(L.wpe.size());
-    for (int w = 0; w < L.Q; ++w)
+    static const int pph = la_lu_env("CNUM_LA_LU_PPH", 0); // test: workers per pretend host
+    const bool topo = CmiNumPhysicalNodes() > 0;
+    for (int w = 0; w < L.Q; ++w) {
         if (L.wpe[w] == CkMyPe())
             L.me = w;
+        L.whost.push_back(pph > 0 ? w / pph
+                          : topo ? CmiPhysicalNodeID(L.wpe[w]) : CmiNodeOf(L.wpe[w]));
+    }
     bool rhs = s.op == LA_SOLVE || s.op == LA_SOLVE_TRIANGULAR;
     L.nrhs = rhs ? s.in[1].cols() : s.op == LA_INV ? L.n : 0;
     if (s.op == LA_SOLVE_TRIANGULAR) {
@@ -2691,6 +2698,25 @@ char* lu_msg_alloc(int64_t bytes) {
 template <int N>
 void lu_msg_free(PartitionImpl<N>* p, char* b) {
     la_free_after(p, std::vector<void*>{b});
+}
+struct LuFreeBoth {
+    void* buf;
+    int left;
+};
+void lu_free_both_cb(void* param, void*) {
+    auto* f = static_cast<LuFreeBoth*>(param);
+    if (--f->left == 0) {
+        comm_free(f->buf);
+        delete f;
+    }
+}
+/// A received chunk that was also forwarded: back to the pool once both streams are past it.
+template <int N>
+void lu_msg_free_fwd(PartitionImpl<N>* p, char* b) {
+    auto* f = new LuFreeBoth{b, 2};
+    CkCallback c1(lu_free_both_cb, f), c2(lu_free_both_cb, f);
+    hapiAddCallback(p->compute_stream_raw, &c1);
+    hapiAddCallback(p->comm_stream_raw, &c2);
 }
 template <int N>
 void lu_copy2d(PartitionImpl<N>* p, void* d, int64_t dp, const void* s, int64_t sp, int64_t w,
@@ -2743,6 +2769,10 @@ void lu_msg_free(PartitionImpl<N>*, char* b) {
     delete[] b;
 }
 template <int N>
+void lu_msg_free_fwd(PartitionImpl<N>*, char* b) {
+    delete[] b;
+}
+template <int N>
 void lu_copy2d(PartitionImpl<N>*, void* d, int64_t dp, const void* s, int64_t sp, int64_t w,
                int64_t h) {
     for (int64_t i = 0; i < h && w > 0; ++i)
@@ -2781,10 +2811,112 @@ void lu_k_put(PartitionImpl<N>* p, T* dst, int64_t di, int64_t dj, const S* src,
     });
 }
 
+#ifdef USE_NVIDIA
+// Row interchanges as one permutation: a thread per column doing the npiv swaps one after the
+// other reads with a stride of lda across a warp and takes milliseconds per panel step. Instead
+// one block works out which row ends up where (at most 2 npiv rows move), then the moved rows of
+// every column are gathered into a buffer and written back, consecutive rows by consecutive
+// threads.
+constexpr int LU_SWAP_MAX = 1024; // npiv limit of lu_swap_perm (shared memory)
+
+/// rows[s] receives what was in row src[s] (s < *count): slot s < npiv is row top + s, the
+/// others are the distinct targets below the panel's rows.
+__global__ void lu_swap_perm(const int64_t* piv, int npiv, int64_t top, int64_t* rows,
+                             int64_t* src, int* count) {
+    __shared__ int64_t q[LU_SWAP_MAX];
+    __shared__ int first[LU_SWAP_MAX], slot[LU_SWAP_MAX];
+    __shared__ int64_t srow[2 * LU_SWAP_MAX];
+    __shared__ int content[2 * LU_SWAP_MAX];
+    __shared__ int nslot;
+    for (int t = threadIdx.x; t < npiv; t += blockDim.x)
+        q[t] = top + piv[t] - 1;
+    __syncthreads();
+    for (int t = threadIdx.x; t < npiv; t += blockDim.x) {
+        int f = t;
+        if (q[t] >= top + npiv)
+            for (int j = 0; j < t; ++j)
+                if (q[j] == q[t]) {
+                    f = j;
+                    break;
+                }
+        first[t] = f;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int ns = npiv;
+        for (int t = 0; t < npiv; ++t) {
+            if (q[t] < top + npiv)
+                slot[t] = static_cast<int>(q[t] - top);
+            else if (first[t] == t) {
+                slot[t] = ns;
+                srow[ns++] = q[t];
+            } else
+                slot[t] = slot[first[t]];
+        }
+        nslot = ns;
+    }
+    __syncthreads();
+    for (int s = threadIdx.x; s < nslot; s += blockDim.x) {
+        content[s] = s;
+        if (s < npiv)
+            srow[s] = top + s;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+        for (int t = 0; t < npiv; ++t) {
+            int a = content[t];
+            content[t] = content[slot[t]];
+            content[slot[t]] = a;
+        }
+    __syncthreads();
+    for (int s = threadIdx.x; s < nslot; s += blockDim.x) {
+        rows[s] = srow[s];
+        src[s] = srow[content[s]];
+    }
+    if (threadIdx.x == 0)
+        *count = nslot;
+}
+
+/// buf[s + j r] = A[src[s] + j lda] (gather) or A[rows[s] + j lda] = buf[s + j r] (scatter).
+template <typename T>
+__global__ void lu_swap_move(T* A, int64_t lda, int64_t ncols, const int64_t* rows,
+                             const int64_t* src, const int* count, T* buf, int r, bool gather) {
+    int n = *count;
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= n)
+        return;
+    for (int64_t j = blockIdx.y; j < ncols; j += gridDim.y) {
+        if (gather)
+            buf[s + j * r] = A[src[s] + j * lda];
+        else
+            A[rows[s] + j * lda] = buf[s + j * r];
+    }
+}
+#endif
+
 /// Row interchanges top + i <-> top + piv[i] - 1, in order, on each of ncols columns.
 template <int N, typename T>
 void lu_k_laswp(PartitionImpl<N>* p, T* A, int64_t lda, int64_t ncols, int64_t top,
                 const int64_t* piv, int npiv) {
+#ifdef USE_NVIDIA
+    if (ncols > 0 && npiv > 0 && npiv <= LU_SWAP_MAX) {
+        cudaStream_t st = p->compute_stream_raw;
+        int r = 2 * npiv;
+        int64_t idx = (2 * static_cast<int64_t>(r) * 8 + 64 + 255) / 256 * 256;
+        char* ws = lu_alloc(p, idx + static_cast<int64_t>(r) * ncols * sizeof(T));
+        int64_t* rows = reinterpret_cast<int64_t*>(ws);
+        int64_t* src = rows + r;
+        int* count = reinterpret_cast<int*>(src + r);
+        T* buf = reinterpret_cast<T*>(ws + idx);
+        lu_swap_perm<<<1, 512, 0, st>>>(piv, npiv, top, rows, src, count);
+        dim3 grid((r + 127) / 128, static_cast<unsigned>(std::min<int64_t>(ncols, 32768)));
+        lu_swap_move<T><<<grid, 128, 0, st>>>(A, lda, ncols, rows, src, count, buf, r, true);
+        lu_swap_move<T><<<grid, 128, 0, st>>>(A, lda, ncols, rows, src, count, buf, r, false);
+        CT_CUDA_CHECK(cudaGetLastError());
+        lu_release(p, ws);
+        return;
+    }
+#endif
     lu_for(p, ncols, LU_LAMBDA(int64_t j) {
         T* c = A + j * lda;
         for (int i = 0; i < npiv; ++i) {
@@ -3014,10 +3146,90 @@ void lu_poke(ArrayDAGGroup* g, int node_id, const std::array<int, 2>& w) {
     la_send_to<2>(g, ChareIndex<2>{{w[0], w[1]}}, node_id, msg);
 }
 
-/// Sends `bytes` (a multiple of 8) at src to every other worker, in chunks.
+enum LuBcast : int { LU_BC_FLAT0, LU_BC_FLAT, LU_BC_FAN, LU_BC_CHAIN };
+
+/// CNUM_LA_LU_BCAST: how a panel reaches the workers. flat: the owner sends it to each (flat0:
+/// worker by worker, in LA_CHUNK messages, as before chunked broadcasts);
+/// fan: to one worker per other host, which passes it to the others of its host; chain
+/// (default): hosts in a line, each host's first worker passing it on to the next host.
+int lu_bcast_mode() {
+    static const int m = [] {
+        const char* e = getenv("CNUM_LA_LU_BCAST");
+        if (e && !strcmp(e, "flat0"))
+            return LU_BC_FLAT0;
+        if (e && !strcmp(e, "flat"))
+            return LU_BC_FLAT;
+        if (e && !strcmp(e, "fan"))
+            return LU_BC_FAN;
+        return LU_BC_CHAIN;
+    }();
+    return m;
+}
+
+/// Panel messages: CNUM_LA_LU_CHUNK_MB (default 16), so a passed-on panel is pipelined.
+int64_t lu_panel_chunk() {
+    static const int64_t c =
+        std::min<int64_t>(LA_CHUNK, int64_t(std::max(1, la_lu_env("CNUM_LA_LU_CHUNK_MB", 16)))
+                                        << 20);
+    return c;
+}
+
+/// Workers that `me` sends the panels of owner o to, the next owner first. Hosts are taken
+/// in the order of their first worker after o, and that worker leads its host.
+std::vector<int> lu_children(const LaLu* L, int o, int me) {
+    int Q = L->Q;
+    std::vector<int> kids;
+    if (lu_bcast_mode() <= LU_BC_FLAT) {
+        for (int d = 1; d < Q && me == o; ++d)
+            kids.push_back((o + d) % Q);
+        return kids;
+    }
+    std::vector<int> leaders;
+    std::map<int, int> lead;
+    for (int d = 0; d < Q; ++d) {
+        int w = (o + d) % Q;
+        if (lead.emplace(L->whost[w], w).second)
+            leaders.push_back(w);
+    }
+    if (lead[L->whost[me]] != me)
+        return kids;
+    std::vector<int> far;
+    if (lu_bcast_mode() == LU_BC_FAN) {
+        if (me == o)
+            far.assign(leaders.begin() + 1, leaders.end());
+    } else {
+        auto it = std::find(leaders.begin(), leaders.end(), me);
+        if (it + 1 != leaders.end())
+            far.push_back(*(it + 1));
+    }
+    for (int d = 1; d < Q; ++d) {
+        int w = (o + d) % Q;
+        if ((w != me && L->whost[w] == L->whost[me]) ||
+            std::find(far.begin(), far.end(), w) != far.end())
+            kids.push_back(w);
+    }
+    return kids;
+}
+
+/// Sends `bytes` (a multiple of 8) at src to every other worker, in chunks. Panels go to
+/// this worker's children (lu_children), chunk by chunk.
 void lu_bcast(PartitionImpl<2>* p, ArrayDAGGroup* g, int node_id, const LaSpec& s, LaLu* L,
               int kind, int id, const char* src, int64_t bytes) {
     int64_t words = bytes / 8, per = LA_CHUNK / 8;
+    if (kind == LU_PANEL && lu_bcast_mode() != LU_BC_FLAT0) {
+        std::vector<int> kids = lu_children(L, L->me, L->me);
+        per = lu_panel_chunk() / 8;
+        for (int64_t lo = 0; lo < words; lo += per)
+            for (int w : kids) {
+                ChareIndex<2> ci{{L->wci[w][0], L->wci[w][1]}};
+                int64_t hi = std::min(words, lo + per), nbytes = (hi - lo) * 8;
+                char* buf = lu_msg_alloc(nbytes);
+                lu_copy2d(p, buf, nbytes, src + lo * 8, nbytes, nbytes, 1);
+                lu_send<2, 2>(p, g, ci, node_id, s.out_name, kind, id, static_cast<int>(lo),
+                              static_cast<int>(hi), static_cast<int>(words), buf, nbytes);
+            }
+        return;
+    }
     for (int w = 0; w < L->Q; ++w) {
         if (w == L->me)
             continue;
@@ -3050,19 +3262,48 @@ void lu_bcast_host(PartitionImpl<2>* p, ArrayDAGGroup* g, int node_id, LaLu* L, 
             la_send_to<2>(g, ChareIndex<2>{{L->wci[w][0], L->wci[w][1]}}, node_id, msg);
 }
 
+/// Passes a received panel chunk on to this worker's children; true if it did.
 template <int N>
-void lu_blob_recv(PartitionImpl<N>* p, LaLu* L, const LaDevChunk& c) {
+bool lu_forward(PartitionImpl<N>* p, ArrayDAGGroup* g, int node_id, const LaSpec& s, LaLu* L,
+                const LaDevChunk& c) {
+    std::vector<int> kids = lu_children(L, L->owner(c.r0), L->me);
+    int64_t nbytes = (static_cast<int64_t>(c.c0) - c.r1) * 8;
+    for (int w : kids) {
+        ChareIndex<2> ci{{L->wci[w][0], L->wci[w][1]}};
+        char* buf = lu_msg_alloc(nbytes);
+#ifdef USE_NVIDIA
+        // on the comm stream: the chunk is on this device already, the compute stream may be busy
+        CT_CUDA_CHECK(cudaMemcpyAsync(buf, c.buf, nbytes, cudaMemcpyDeviceToDevice,
+                                      p->comm_stream_raw));
+        int rd[6] = {c.r0, c.r1, 0, c.c0, c.c1, 0};
+        la_dev_send_to<N, 2>(p, g, ci, node_id, LU_PANEL, s.out_name, rd, nbytes, buf);
+#else
+        (void)p;
+        memcpy(buf, c.buf, nbytes);
+        lu_send<N, 2>(p, g, ci, node_id, s.out_name, LU_PANEL, c.r0, c.r1, c.c0, c.c1, buf,
+                      nbytes);
+#endif
+    }
+    return !kids.empty();
+}
+
+template <int N>
+void lu_blob_recv(PartitionImpl<N>* p, LaLu* L, const LaDevChunk& c, bool fwd) {
     LaLuBlob& b = L->blobs[{c.kind, c.r0}];
     int64_t lo = c.r1, hi = c.c0;
     b.total = c.c1;
     if (lo == 0 && hi == b.total) {
         b.buf = c.buf;
         b.comm = true;
+        b.fwd = fwd;
     } else {
         if (b.buf == nullptr)
             b.buf = lu_alloc(p, b.total * 8);
         lu_copy2d(p, b.buf + lo * 8, (hi - lo) * 8, c.buf, (hi - lo) * 8, (hi - lo) * 8, 1);
-        lu_msg_free(p, c.buf);
+        if (fwd)
+            lu_msg_free_fwd(p, c.buf);
+        else
+            lu_msg_free(p, c.buf);
     }
     b.got += hi - lo;
 }
@@ -3076,7 +3317,9 @@ const char* lu_blob(LaLu* L, int kind, int id) {
 
 void lu_blob_release(PartitionImpl<2>* p, LaLu* L, int kind, int id) {
     auto it = L->blobs.find({kind, id});
-    if (it->second.comm)
+    if (it->second.comm && it->second.fwd)
+        lu_msg_free_fwd(p, it->second.buf);
+    else if (it->second.comm)
         lu_msg_free(p, it->second.buf);
     else
         lu_release(p, it->second.buf);
@@ -3586,7 +3829,8 @@ bool la_lu_place(PartitionImpl<N>* p, ArrayDAGGroup* g, int node_id, const LaSpe
 }
 
 template <int N, typename T>
-void la_lu_recv(PartitionImpl<N>* p, const LaSpec& s, LinalgState<N>& st, const LaDevChunk& c) {
+void la_lu_recv(PartitionImpl<N>* p, ArrayDAGGroup* g, int node_id, const LaSpec& s,
+                LinalgState<N>& st, const LaDevChunk& c) {
     LaLu* L = st.lu;
     switch (c.kind) {
     case LU_A:
@@ -3606,7 +3850,7 @@ void la_lu_recv(PartitionImpl<N>* p, const LaSpec& s, LinalgState<N>& st, const 
     case LU_PANEL:
     case LU_Y:
     case LU_Z:
-        lu_blob_recv<N>(p, L, c);
+        lu_blob_recv<N>(p, L, c, c.kind == LU_PANEL && lu_forward<N>(p, g, node_id, s, L, c));
         break;
     case LU_X: {
         int64_t k = c.r0, w = c.c1 - c.c0, tc = 1, coff = 0;
@@ -3655,7 +3899,7 @@ static bool la_lu_progress(PartitionImpl<N>* p, ArrayDAGGroup* g, int node_id, c
     la_dispatch(s.dt, [&](auto tag) {
         using T = decltype(tag);
         for (auto& c : chunks)
-            la_lu_recv<N, T>(p, s, st, c);
+            la_lu_recv<N, T>(p, g, node_id, s, st, c);
         if constexpr (N == 2)
             if (st.lu)
                 la_lu_run<T>(p, g, node_id, s, st.lu);
