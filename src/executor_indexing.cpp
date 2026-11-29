@@ -2384,10 +2384,10 @@ enum GxPay { GX_GIVE, GX_COPY, GX_BORROW };
 
 int gx_chare_pe(ArrayDAGGroup* g, int nd, const int c[3]) {
     if (nd == 1)
-        return g->partition_proxy_1.ckLocalBranch()->lastKnown(CkArrayIndex1D(c[0]));
+        return g->partition_proxy_1.ckLocalBranch()->procNum(CkArrayIndex1D(c[0]));
     if (nd == 2)
-        return g->partition_proxy_2.ckLocalBranch()->lastKnown(CkArrayIndex2D(c[0], c[1]));
-    return g->partition_proxy_3.ckLocalBranch()->lastKnown(CkArrayIndex3D(c[0], c[1], c[2]));
+        return g->partition_proxy_2.ckLocalBranch()->procNum(CkArrayIndex2D(c[0], c[1]));
+    return g->partition_proxy_3.ckLocalBranch()->procNum(CkArrayIndex3D(c[0], c[1], c[2]));
 }
 
 /// Sends h with `bytes` of device payload: by pointer within the process (given
