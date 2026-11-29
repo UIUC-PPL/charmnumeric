@@ -467,11 +467,15 @@ class ChareIndex {
 // first of three), so aligned boxes such as 2x2, 4x4, 4x1 or 2x2x2 chares from the
 // origin spread evenly. Other counts: a linear map whose strides are coprime with the
 // PE count, so every row, column and pillar of chares cycles through all PEs.
+// 1-D chare i lives with 2-D chare (i, 0): a vector tiled like a matrix's rows (matvec
+// results and operands, axis-1 reductions, bincount weights) then sits on its rows' PE.
 inline int chare_home_pe(int ndims, const int* idx, int num_pes) {
     if (num_pes <= 1)
         return 0;
-    if (ndims == 1)
-        return idx[0] % num_pes;
+    if (ndims == 1) {
+        const int row[2] = {idx[0], 0};
+        return chare_home_pe(2, row, num_pes);
+    }
     if ((num_pes & (num_pes - 1)) != 0) {
         auto coprime_from = [num_pes](int s) {
             auto gcd = [](int a, int b) {
