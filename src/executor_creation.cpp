@@ -37,7 +37,7 @@ CkArrayIndex chare_array_index(const std::array<int, N>& idx) {
         return CkArrayIndex3D(idx[0], idx[1], idx[2]);
 }
 
-/// PE that stages chare idx's UPLOAD tiles: its home PE (CNUM_UPLOAD_STAGE_SHIFT moves
+/// PE that stages chare idx's UPLOAD tiles: the chare's PE (CNUM_UPLOAD_STAGE_SHIFT moves
 /// staging off the chares to test the fetch path).
 template <int N>
 int upload_stage_pe(CkLocMgr* loc_mgr, const std::array<int, N>& idx) {
@@ -45,7 +45,7 @@ int upload_stage_pe(CkLocMgr* loc_mgr, const std::array<int, N>& idx) {
         const char* e = getenv("CNUM_UPLOAD_STAGE_SHIFT");
         return e ? atoi(e) : 0;
     }();
-    return (loc_mgr->homePe(chare_array_index<N>(idx)) + shift) % CkNumPes();
+    return (loc_mgr->procNum(chare_array_index<N>(idx)) + shift) % CkNumPes();
 }
 
 template <int N>

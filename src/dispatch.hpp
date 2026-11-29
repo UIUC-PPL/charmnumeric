@@ -254,8 +254,8 @@ static void device_pack_send(PartitionImpl<N_sender>* partition,
     pending[ds->send_id] = send_buf;
 #ifdef USE_NVIDIA
     auto target = proxy_at<N_target>(target_proxy, target_ci);
-    // partitions do not migrate: lastKnown is the target's PE
-    int target_pe = target.ckLocalBranch()->lastKnown(target.ckGetIndex());
+    // partitions do not migrate, so the map's PE is the target's
+    int target_pe = target.ckLocalBranch()->procNum(target.ckGetIndex());
     ds->target_pe = target_pe;
     if (CmiNodeOf(target_pe) != CkMyNode()) {
         ds->local = false;

@@ -862,7 +862,7 @@ void send_ctrl(PartitionImpl<1>* p, int chare, int node_id, const std::vector<ch
 
 int pe_of(PartitionImpl<1>* p, int chare) {
     auto target = p->thisProxy[chare];
-    return target.ckLocalBranch()->lastKnown(target.ckGetIndex());
+    return target.ckLocalBranch()->procNum(target.ckGetIndex());
 }
 
 /// Hands `buf` (ownership) to `chare`: by pointer on this PE, else as a data message.
@@ -1572,7 +1572,7 @@ auto ax_proxy(PartitionImpl<N>* p, const std::array<int, 3>& c) {
 template <int N>
 bool ax_on_pe(PartitionImpl<N>* p, const std::array<int, 3>& c) {
     auto t = ax_proxy<N>(p, c);
-    return t.ckLocalBranch()->lastKnown(t.ckGetIndex()) == CkMyPe();
+    return t.ckLocalBranch()->procNum(t.ckGetIndex()) == CkMyPe();
 }
 
 /// Hands `buf` (ownership) to chare c: by pointer on this PE, else as a data message.
