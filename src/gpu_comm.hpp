@@ -5,10 +5,13 @@
 // - Same host: CUDA IPC. Each process carves send blocks out of a few cudaMalloc slabs whose
 //   IPC handles travel with the messages; the receiver maps a peer slab once and copies
 //   device to device. Used only for pairs that passed the startup probe (gpu_comm.cpp).
-// - Other hosts, failed pairs, or CNUM_GPU_IPC=0: staged through pooled pinned host buffers.
-//   The receiver fetches the sender's pinned block straight into a pinned block of its own
-//   (receive_pinned, Charm++ zero-copy get), so no host memcpy runs on either side where the
-//   transfer reads remote memory (staged_zc); elsewhere the block goes as a plain message.
+// - Other hosts on Reconverse builds, 1 MB to 256 MB: GPU-direct RDMA between CkDeviceMalloc
+//   blocks (receive_net, gpu_net_* below).
+// - Other hosts otherwise, failed pairs, or CNUM_GPU_IPC=0: staged through pooled pinned host
+//   buffers. The receiver fetches the sender's pinned block straight into a pinned block of
+//   its own (receive_pinned, Charm++ zero-copy get), so no host memcpy runs on either side
+//   where the transfer reads remote memory (staged_zc); elsewhere the block goes as a plain
+//   message.
 
 #include <algorithm>
 #include <atomic>
@@ -625,6 +628,272 @@ inline CkNcpyBuffer staged_zc_buffer(StagedZc how, void* block, int64_t offset, 
         return b;
     }
     return CkNcpyBuffer(p, bytes, CK_BUFFER_REG, CK_BUFFER_DEREG);
+}
+
+// GPU-direct messages between hosts (receive_net): the network card reads the sender's device
+// buffer into the receiver's, with no host copy. Only on Reconverse builds, whose
+// CkDeviceBuffer path is RDMA between device buffers; elsewhere that path stages through host
+// memory and the pinned staged path above is faster. Both ends use CkDeviceMalloc blocks:
+// the runtime registers each of its arenas with the network once, where any other buffer is
+// registered per message (main) or not released at all (rate-aware-gpu-lb without the
+// release fix). On rate-aware-gpu-lb the arenas are registered once only under +gpupool.
+#if defined(CMK_RECONVERSE) && CMK_RECONVERSE
+#define CNUM_GPU_NET_IMPL 1
+long CmiRegisteredBuffers(void) __attribute__((weak)); // not in every Reconverse
+#else
+#define CNUM_GPU_NET_IMPL 0
+#endif
+
+struct GpuNet {
+    int enabled = -1;
+    int64_t min = 0, max = 0, limit[2] = {}; // limit, live, peak: [0] send, [1] receive blocks
+    struct Block {
+        int64_t charge;
+        int side, pe;
+    };
+    std::unordered_map<void*, Block> live;
+    int64_t live_bytes[2] = {}, peak_bytes[2] = {};
+    // blocks of dead partitions, dropped without reuse (a transfer may still be using them):
+    // they stay in the arenas, so they stay in the budgets
+    int64_t leaked_bytes[2] = {};
+    std::unordered_map<int, int> in_flight; // PE -> send blocks
+    struct Waiter {
+        int pe;
+        int64_t bytes;
+        const void* part; // sending partition
+        std::function<void(void*)> go;
+        std::function<void()> cancel;
+    };
+    std::deque<Waiter> waiters; // sends waiting for a send block (gpu_net_wait)
+    // counters: sends from a pool block, receives into a pool block, receives into an
+    // ordinary comm buffer (the receive budget was used up)
+    int64_t n[3] = {}, bytes[3] = {};
+    double last_print = 0;
+    std::mutex mu;
+};
+
+inline GpuNet& gpu_net() {
+    static GpuNet net;
+    return net;
+}
+
+/// Cross-host messages of CNUM_GPU_NET_MIN (default 1 MB) to CNUM_GPU_NET_MAX (default and
+/// at most 256 MB) bytes go GPU-direct unless CNUM_GPU_NET=0. Smaller ones are faster staged.
+/// The pool's buddy arenas are twice the largest request, registered whole: on
+/// rate-aware-gpu-lb a process may register at most 4 GB of them (2 GB per arena), and on
+/// main a 2 GiB arena would overflow the int length of the registration. Pool blocks held
+/// at once are capped per process: CNUM_GPU_NET_SEND_MB (512) for sends, which past it wait
+/// for this PE's earlier sends to complete (staged only if it has none in flight), and
+/// CNUM_GPU_NET_RECV_MB (1024) for receives in flight, which past it land in an ordinary
+/// comm buffer registered for that message.
+inline bool gpu_net_on() {
+    auto& g = gpu_net();
+    std::lock_guard<std::mutex> lock(g.mu);
+    if (g.enabled < 0) {
+        g.enabled = 0;
+#if CNUM_GPU_NET_IMPL
+        g.enabled = gpu_comm_env("CNUM_GPU_NET", 1, 0, 1) != 0 && !CmiUseCopyBasedRDMA;
+#endif
+        g.min = gpu_comm_env("CNUM_GPU_NET_MIN", 1 << 20, 1, int64_t(1) << 30);
+        g.max = gpu_comm_env("CNUM_GPU_NET_MAX", 256 << 20, 1, 256 << 20);
+        g.limit[0] = gpu_comm_env("CNUM_GPU_NET_SEND_MB", 512, 0, 1 << 20) << 20;
+        g.limit[1] = gpu_comm_env("CNUM_GPU_NET_RECV_MB", 1024, 0, 1 << 20) << 20;
+        if (g.enabled && CkMyPe() == 0)
+            CkPrintf("gpu net: GPU-direct between hosts for messages of %lld to %lld bytes, "
+                     "pool blocks up to %lld MB sending and %lld MB receiving per process\n",
+                     (long long)g.min, (long long)g.max, (long long)(g.limit[0] >> 20),
+                     (long long)(g.limit[1] >> 20));
+    }
+    return g.enabled;
+}
+
+/// A message of `bytes` from this PE to PE `dst` may go GPU-direct (receive_net).
+inline bool gpu_net_route(int dst, int64_t bytes) {
+    if (!gpu_net_on())
+        return false;
+    auto& g = gpu_net();
+    return bytes >= g.min && bytes <= g.max &&
+           CmiPhysicalNodeID(dst) != CmiPhysicalNodeID(CkMyPe());
+}
+
+/// CNUM_GPU_NET_STATS=1: one line per process at most once a second while GPU-direct
+/// messages flow; with g.mu held.
+inline void gpu_net_stats_locked(GpuNet& g) {
+    static const bool on = std::getenv("CNUM_GPU_NET_STATS") != nullptr;
+    if (!on)
+        return;
+    double t = StageStat::now();
+    if (t - g.last_print < 1.0)
+        return;
+    g.last_print = t;
+    long regs = -1;
+#if CNUM_GPU_NET_IMPL
+    if (&CmiRegisteredBuffers != nullptr)
+        regs = CmiRegisteredBuffers();
+#endif
+    printf("gpunet pid=%d pe=%d t=%.3f send pool n=%lld bytes=%lld recv pool n=%lld bytes=%lld "
+           "other n=%lld bytes=%lld live=%.1f/%.1fMB peak=%.1f/%.1fMB leaked=%.1fMB regs=%ld\n",
+           (int)getpid(), CkMyPe(), t, (long long)g.n[0], (long long)g.bytes[0],
+           (long long)g.n[1], (long long)g.bytes[1], (long long)g.n[2], (long long)g.bytes[2],
+           g.live_bytes[0] / 1048576.0, g.live_bytes[1] / 1048576.0, g.peak_bytes[0] / 1048576.0,
+           g.peak_bytes[1] / 1048576.0, (g.leaked_bytes[0] + g.leaked_bytes[1]) / 1048576.0, regs);
+    fflush(stdout);
+}
+
+/// Counts a GPU-direct send from a pool block (kind 0), receive into a pool block (1) or
+/// receive into an ordinary buffer (2).
+inline void gpu_net_count(int kind, int64_t bytes) {
+    auto& g = gpu_net();
+    std::lock_guard<std::mutex> lock(g.mu);
+    ++g.n[kind];
+    g.bytes[kind] += bytes;
+    gpu_net_stats_locked(g);
+}
+
+/// gpu_net_alloc with g.mu held.
+inline void* gpu_net_alloc_locked(GpuNet& g, int64_t bytes, bool recv) {
+#if CNUM_GPU_NET_IMPL
+    int64_t charge = 4096;
+    while (charge < bytes)
+        charge <<= 1; // the pool's buddy blocks
+    if (g.live_bytes[recv] + g.leaked_bytes[recv] + charge > g.limit[recv])
+        return nullptr;
+    void* p = CkDeviceMalloc(bytes);
+    if (!p)
+        return nullptr;
+    g.live_bytes[recv] += charge;
+    g.peak_bytes[recv] = std::max(g.peak_bytes[recv], g.live_bytes[recv]);
+    g.live[p] = {charge, recv, CkMyPe()};
+    if (!recv)
+        ++g.in_flight[CkMyPe()];
+    return p;
+#else
+    (void)g;
+    (void)bytes;
+    (void)recv;
+    return nullptr;
+#endif
+}
+
+/// A CkDeviceMalloc block of at least `bytes` for sending (recv = false) or receiving, or
+/// nullptr when that side's budget is used up, or (sending) this PE has sends waiting.
+inline void* gpu_net_alloc(int64_t bytes, bool recv) {
+    if (!gpu_net_on())
+        return nullptr;
+    auto& g = gpu_net();
+    std::lock_guard<std::mutex> lock(g.mu);
+    if (!recv && std::any_of(g.waiters.begin(), g.waiters.end(),
+                             [](const GpuNet::Waiter& w) { return w.pe == CkMyPe(); }))
+        return nullptr;
+    return gpu_net_alloc_locked(g, bytes, recv);
+}
+
+/// The send budget is used up: queue `go(block)` to run once this PE returns a send block
+/// (gpu_net_retry), or go(nullptr) (stage it) once it has none in flight and the message
+/// still does not fit; `cancel` runs instead if partition `part` goes away first. False
+/// (stage it now) unless this PE has send blocks in flight.
+inline bool gpu_net_wait(int64_t bytes, const void* part, std::function<void(void*)> go,
+                         std::function<void()> cancel) {
+    auto& g = gpu_net();
+    std::lock_guard<std::mutex> lock(g.mu);
+    if (g.in_flight[CkMyPe()] == 0)
+        return false;
+    g.waiters.push_back({CkMyPe(), bytes, part, std::move(go), std::move(cancel)});
+    return true;
+}
+
+/// Start this PE's waiting sends, in order, while send blocks are to be had.
+inline void gpu_net_retry() {
+    auto& g = gpu_net();
+    while (true) {
+        std::function<void(void*)> go;
+        void* p;
+        {
+            std::lock_guard<std::mutex> lock(g.mu);
+            auto it = std::find_if(g.waiters.begin(), g.waiters.end(),
+                                   [](const GpuNet::Waiter& w) { return w.pe == CkMyPe(); });
+            if (it == g.waiters.end())
+                return;
+            p = gpu_net_alloc_locked(g, it->bytes, false);
+            if (!p && g.in_flight[CkMyPe()] > 0)
+                return;
+            go = std::move(it->go);
+            g.waiters.erase(it);
+        }
+        go(p);
+    }
+}
+
+/// Drop the waiting sends of partition `part` (its destructor).
+inline void gpu_net_cancel(const void* part) {
+    auto& g = gpu_net();
+    std::vector<std::function<void()>> cancels;
+    {
+        std::lock_guard<std::mutex> lock(g.mu);
+        for (auto it = g.waiters.begin(); it != g.waiters.end();)
+            if (it->part == part) {
+                cancels.push_back(std::move(it->cancel));
+                it = g.waiters.erase(it);
+            } else {
+                ++it;
+            }
+    }
+    for (auto& c : cancels)
+        c();
+}
+
+/// `p` is a gpu_net_alloc block.
+inline bool gpu_net_owns(void* p) {
+    auto& g = gpu_net();
+    std::lock_guard<std::mutex> lock(g.mu);
+    return g.live.count(p) > 0;
+}
+
+/// Stop tracking block `p`, counting it as leaked if `leak`; true if it was one.
+inline bool gpu_net_untrack_locked(GpuNet& g, void* p, bool leak) {
+    auto it = g.live.find(p);
+    if (it == g.live.end())
+        return false;
+    g.live_bytes[it->second.side] -= it->second.charge;
+    if (leak)
+        g.leaked_bytes[it->second.side] += it->second.charge;
+    if (it->second.side == 0)
+        --g.in_flight[it->second.pe];
+    g.live.erase(it);
+    return true;
+}
+
+/// Return a gpu_net_alloc block to the pool; false if `p` is not one. Host bookkeeping only:
+/// the caller has no device work left on it.
+inline bool gpu_net_free(void* p) {
+#if CNUM_GPU_NET_IMPL
+    auto& g = gpu_net();
+    {
+        std::lock_guard<std::mutex> lock(g.mu);
+        if (!gpu_net_untrack_locked(g, p, false))
+            return false;
+    }
+    CkDeviceFree(p);
+    return true;
+#else
+    (void)p;
+    return false;
+#endif
+}
+
+/// Drop a block of a dying partition without reusing it (a transfer may still be using it);
+/// this PE's waiting sends may now have to go another way (gpu_net_retry). False if `p` is
+/// not a gpu_net_alloc block.
+inline bool gpu_net_forget(void* p) {
+    auto& g = gpu_net();
+    bool found;
+    {
+        std::lock_guard<std::mutex> lock(g.mu);
+        found = gpu_net_untrack_locked(g, p, true);
+    }
+    if (found)
+        gpu_net_retry();
+    return found;
 }
 
 /// Process exit: no new IPC sends or mappings, and late frees become no-ops. Slabs, peer

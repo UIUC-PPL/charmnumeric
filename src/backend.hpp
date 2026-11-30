@@ -374,7 +374,7 @@ inline void comm_free(void* ptr) {
         }
 #ifdef USE_NVIDIA
         lock.unlock(); // gpu_ipc_free may start waiting sends, which allocate here
-        if (gpu_ipc_free(ptr))
+        if (gpu_ipc_free(ptr) || gpu_net_free(ptr))
             return;
 #endif
         Kokkos::kokkos_free<DeviceSpace>(ptr);
@@ -1224,6 +1224,7 @@ class PartitionImpl {
     std::unordered_map<int, void*> pending_sends;
     // Posted device recv buffers, keyed by message identity; nocopydevice passes a null data pointer.
     std::map<std::vector<int>, std::deque<char*>> posted_recv_bufs;
+    std::map<std::vector<int>, std::deque<char*>> posted_net_bufs; // the same for receive_net
     unsigned next_send_id = 0;
 #ifdef USE_NVIDIA
     cudaStream_t compute_stream_raw;
@@ -1260,6 +1261,13 @@ class PartitionImpl {
     void receive_data(int& node_id, int& input_index, int& name, int& ndims, int*& region_data,
                       int64_t& size, char*& data, CkDeviceBufferPost* devicePost);
     void send_complete(int send_id);
+    /// GPU-direct message from another host (gpu_net_route): the post entry gives the network
+    /// card a pool block to write into; the payload is copied out on the comm stream, the
+    /// block returned, and the copy delivered as receive_data.
+    void receive_net(int& node_id, int& input_index, int& name, int& ndims, int*& region_data,
+                     int64_t& size, char*& data, CkDeviceBufferPost* devicePost);
+    void receive_net(int node_id, int input_index, int name, int ndims, int* region_data,
+                     int64_t size, char* data);
     void receive_ipc(int node_id, int input_index, int name, int ndims, int* region_data,
                      int64_t size, int src_node, int slab, int64_t offset, const char* handle,
                      const CkCallback& done);
@@ -1453,6 +1461,14 @@ class Partition1D : public CBase_Partition1D {
         impl.send_complete(CkGetRefNum(msg));
         CkFreeMsg(msg);
     }
+    void receive_net(int& node_id, int& input_index, int& name, int& ndims, int*& region_data,
+                     int64_t& size, char*& data, CkDeviceBufferPost* devicePost) {
+        impl.receive_net(node_id, input_index, name, ndims, region_data, size, data, devicePost);
+    }
+    void receive_net(int node_id, int input_index, int name, int ndims, int* region_data,
+                     int64_t size, char* data) {
+        impl.receive_net(node_id, input_index, name, ndims, region_data, size, data);
+    }
     void receive_ipc(int node_id, int input_index, int name, int ndims, int* region_data,
                      int64_t size, int src_node, int slab, int64_t offset, int hsize,
                      char* handle, CkCallback done) {
@@ -1529,6 +1545,14 @@ class Partition2D : public CBase_Partition2D {
         impl.send_complete(CkGetRefNum(msg));
         CkFreeMsg(msg);
     }
+    void receive_net(int& node_id, int& input_index, int& name, int& ndims, int*& region_data,
+                     int64_t& size, char*& data, CkDeviceBufferPost* devicePost) {
+        impl.receive_net(node_id, input_index, name, ndims, region_data, size, data, devicePost);
+    }
+    void receive_net(int node_id, int input_index, int name, int ndims, int* region_data,
+                     int64_t size, char* data) {
+        impl.receive_net(node_id, input_index, name, ndims, region_data, size, data);
+    }
     void receive_ipc(int node_id, int input_index, int name, int ndims, int* region_data,
                      int64_t size, int src_node, int slab, int64_t offset, int hsize,
                      char* handle, CkCallback done) {
@@ -1604,6 +1628,14 @@ class Partition3D : public CBase_Partition3D {
     void send_complete(CkDataMsg* msg) {
         impl.send_complete(CkGetRefNum(msg));
         CkFreeMsg(msg);
+    }
+    void receive_net(int& node_id, int& input_index, int& name, int& ndims, int*& region_data,
+                     int64_t& size, char*& data, CkDeviceBufferPost* devicePost) {
+        impl.receive_net(node_id, input_index, name, ndims, region_data, size, data, devicePost);
+    }
+    void receive_net(int node_id, int input_index, int name, int ndims, int* region_data,
+                     int64_t size, char* data) {
+        impl.receive_net(node_id, input_index, name, ndims, region_data, size, data);
     }
     void receive_ipc(int node_id, int input_index, int name, int ndims, int* region_data,
                      int64_t size, int src_node, int slab, int64_t offset, int hsize,

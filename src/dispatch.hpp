@@ -91,6 +91,7 @@ struct DeferredSendParam {
     int ipc_slab;
     int64_t ipc_offset;
     void* host_buf = nullptr; // pinned copy of send_buf (another host)
+    void* net_buf = nullptr;  // pool copy of send_buf, GPU-direct to another host
     bool local = true;        // target in this process
     int target_pe = -1;
 
@@ -104,7 +105,8 @@ struct DeferredSendParam {
 };
 
 /// C callback invoked by HAPI when comm_stream packing completes.
-/// Performs the actual send: staged (zero-copy or marshalled), IPC or CkDeviceBuffer.
+/// Performs the actual send: staged (zero-copy or marshalled), IPC, GPU-direct or
+/// CkDeviceBuffer.
 template <int N_sender, int N_target = N_sender>
 static void deferred_send_cb(void* param, void* msg) {
     auto* p = static_cast<DeferredSendParam<N_sender, N_target>*>(param);
@@ -160,6 +162,14 @@ static void deferred_send_cb(void* param, void* msg) {
             p->node_id, p->input_index, p->inp_name, N_target, p->region_data, p->byte_size,
             CkMyNode(), p->ipc_slab, p->ipc_offset, (int)sizeof(h),
             reinterpret_cast<const char*>(&h), cb);
+    } else if (p->net_buf) {
+        // The copy into the pool block is done; the network card reads the block, and
+        // send_complete returns it to the pool once the receiver has it.
+        comm_free(p->send_buf);
+        gpu_net_count(0, p->byte_size);
+        proxy_at<N_target>(p->target_proxy, p->target_ci).receive_net(
+            p->node_id, p->input_index, p->inp_name, N_target, p->region_data, p->byte_size,
+            CkDeviceBuffer(static_cast<char*>(p->net_buf), cb));
     } else if (p->local && p->byte_size > ct_msg_max_bytes()) {
         // charmxi posts nocopydevice sizes as int: same process, so pass the pointer itself
         proxy_at<N_target>(p->target_proxy, p->target_ci).receive_ipc(
@@ -208,6 +218,18 @@ static void staged_send_start(DeferredSendParam<N_sender, N_target>* ds) {
     if ((ds->host_buf = pinned_alloc(ds->byte_size)))
         hapiCheck(cudaMemcpyAsync(ds->host_buf, ds->send_buf, ds->byte_size,
                                   cudaMemcpyDeviceToHost, st));
+    CkCallback hapi_cb(deferred_send_cb<N_sender, N_target>, ds);
+    hapiAddCallback(st, &hapi_cb);
+}
+
+/// GPU-direct send to another host: copy the packed buffer into pool block `buf`, whose
+/// network registration the runtime keeps, then send it from the stream callback.
+template <int N_sender, int N_target>
+static void net_send_start(DeferredSendParam<N_sender, N_target>* ds, void* buf) {
+    ds->net_buf = buf;
+    cudaStream_t st = ds->partition->comm_stream_raw;
+    hapiCheck(cudaMemcpyAsync(buf, ds->send_buf, ds->byte_size, cudaMemcpyDeviceToDevice, st));
+    ds->partition->pending_sends[ds->send_id] = buf;
     CkCallback hapi_cb(deferred_send_cb<N_sender, N_target>, ds);
     hapiAddCallback(st, &hapi_cb);
 }
@@ -272,6 +294,24 @@ static void device_pack_send(PartitionImpl<N_sender>* partition,
                     [ds](void* buf, int slab, int64_t offset) {
                         if (buf)
                             ipc_send_start<N_sender, N_target>(ds, buf, slab, offset);
+                        else
+                            staged_send_start<N_sender, N_target>(ds);
+                    },
+                    [ds] { delete ds; }))
+                return;
+        }
+        // GPU-direct from a pool block; past CNUM_GPU_NET_SEND_MB, wait for this PE's earlier
+        // GPU-direct sends to complete rather than stage
+        if (gpu_net_route(target_pe, byte_size) && byte_size <= ct_msg_max_bytes()) {
+            if (void* buf = gpu_net_alloc(byte_size, false)) {
+                net_send_start<N_sender, N_target>(ds, buf);
+                return;
+            }
+            if (gpu_net_wait(
+                    byte_size, partition,
+                    [ds](void* buf) {
+                        if (buf)
+                            net_send_start<N_sender, N_target>(ds, buf);
                         else
                             staged_send_start<N_sender, N_target>(ds);
                     },
