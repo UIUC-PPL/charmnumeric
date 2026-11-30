@@ -61,12 +61,15 @@ PartitionImpl<N>::~PartitionImpl() {
     }
 #ifdef USE_NVIDIA
     gpu_ipc_cancel(this); // sends waiting for an IPC block; their buffers are in pending_sends
+    gpu_net_cancel(this); // the same for a GPU-direct send block
+    gpu_net_retry();      // other partitions' sends waiting behind this one's
 #endif
 #ifdef USE_KOKKOS
     Kokkos::fence("ct_partition_exit"); // packs and copies on the comm stream
     for (auto& [id, ptr] : pending_sends) {
 #ifdef USE_NVIDIA
-        if (gpu_ipc_forget(ptr) || pinned_forget(ptr)) // a receiver may still be copying it
+        // a receiver may still be copying it
+        if (gpu_ipc_forget(ptr) || pinned_forget(ptr) || gpu_net_forget(ptr))
             continue;
 #endif
         comm_free(ptr);
@@ -75,6 +78,14 @@ PartitionImpl<N>::~PartitionImpl() {
     for (auto& [key, bufs] : posted_recv_bufs)
         for (char* p : bufs)
             comm_free(p);
+    for (auto& [key, bufs] : posted_net_bufs)
+        for (char* p : bufs) {
+#ifdef USE_NVIDIA
+            if (gpu_net_forget(p)) // a get may still be writing it
+                continue;
+#endif
+            comm_free(p);
+        }
 #endif
 #ifdef USE_NVIDIA
     cudaEventDestroy(join_event);

@@ -47,6 +47,9 @@ mainmodule charmnumeric
                                 char data[size]);
 #ifdef USE_KOKKOS
         entry void send_complete(CkDataMsg* msg);
+        entry void receive_net(int node_id, int input_index, int name,
+                               int ndims, int region_data[ndims*3],
+                               int64_t size, nocopydevice char data[size]);
         entry void receive_ipc(int node_id, int input_index, int name,
                                int ndims, int region_data[ndims*3], int64_t size,
                                int src_node, int slab, int64_t offset,
@@ -86,6 +89,9 @@ mainmodule charmnumeric
                                 char data[size]);
 #ifdef USE_KOKKOS
         entry void send_complete(CkDataMsg* msg);
+        entry void receive_net(int node_id, int input_index, int name,
+                               int ndims, int region_data[ndims*3],
+                               int64_t size, nocopydevice char data[size]);
         entry void receive_ipc(int node_id, int input_index, int name,
                                int ndims, int region_data[ndims*3], int64_t size,
                                int src_node, int slab, int64_t offset,
@@ -125,6 +131,9 @@ mainmodule charmnumeric
                                 char data[size]);
 #ifdef USE_KOKKOS
         entry void send_complete(CkDataMsg* msg);
+        entry void receive_net(int node_id, int input_index, int name,
+                               int ndims, int region_data[ndims*3],
+                               int64_t size, nocopydevice char data[size]);
         entry void receive_ipc(int node_id, int input_index, int name,
                                int ndims, int region_data[ndims*3], int64_t size,
                                int src_node, int slab, int64_t offset,

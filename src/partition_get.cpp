@@ -57,7 +57,8 @@ void mem_stats_report(ArrayDAGGroup* g, int epoch) {
     struct mallinfo2 mi = mallinfo2();
     const double MB = 1 << 20;
     double dev_used = 0, pool = 0, large = 0, pinned = 0;
-    int64_t ipc_slabs = 0, ipc_live = 0;
+    int64_t ipc_slabs = 0, ipc_live = 0, net_live = 0, net_peak = 0;
+    long regs = -1;
 #ifdef USE_KOKKOS
     {
         auto& cp = comm_pool();
@@ -82,13 +83,25 @@ void mem_stats_report(ArrayDAGGroup* g, int epoch) {
         for (auto& [p, sc] : a.live)
             ipc_live += int64_t(1) << sc.second;
     }
+    {
+        auto& g = gpu_net();
+        std::lock_guard<std::mutex> lock(g.mu);
+        net_live = g.live_bytes[0] + g.live_bytes[1];
+        net_peak = g.peak_bytes[0] + g.peak_bytes[1];
+    }
+#if CNUM_GPU_NET_IMPL
+    if (&CmiRegisteredBuffers != nullptr)
+        regs = CmiRegisteredBuffers();
+#endif
 #endif
     CkPrintf("[mem] pe %d epoch %d dev_used %.0f | live %lld %.0f/%.0f MB | free %lld in %lld "
              "keys %.0f/%.0f MB | comm_pool %.0f+%.0f pinned %.0f MB | ipc %lld slabs %.0f MB "
-             "live | states %lld sends %lld | dags %lld kernels %zu | heap %.0f MB\n",
+             "live | net %.0f/%.0f MB regs %ld | states %lld sends %lld | dags %lld kernels %zu | "
+             "heap %.0f MB\n",
              CkMyPe(), epoch, dev_used, (long long)t.live, t.live_dev / MB, t.live_host / MB,
              (long long)t.freed, (long long)t.free_keys, t.free_dev / MB, t.free_host / MB, pool,
-             large, pinned, (long long)ipc_slabs, ipc_live / MB, (long long)t.states,
+             large, pinned, (long long)ipc_slabs, ipc_live / MB, net_live / MB, net_peak / MB,
+             regs, (long long)t.states,
              (long long)t.sends, (long long)dags, g->compile_cache.size(),
              (mi.uordblks + mi.hblkhd) / MB);
 }
