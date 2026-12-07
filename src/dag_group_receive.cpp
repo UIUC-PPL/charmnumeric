@@ -339,7 +339,7 @@ void ArrayDAGGroup::receive_dag_now(int epoch, int size, char* serialized_dag) {
                 auto mat_it = array_meta.find(mat_op_name);
                 if (mat_it != array_meta.end()) {
                     int mat_ndims = mat_it->second.ndims;
-                    int mat_rows = mat_it->second.global_shape[0];
+                    int mat_rows = mat_it->second.global_shape[matmul_trans(ast_node) ? 1 : 0];
                     if (ast_node->operand_regions.size() >= 1) {
                         if (mat_ndims == 3) {
                             auto* mr =

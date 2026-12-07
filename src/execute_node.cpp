@@ -605,10 +605,11 @@ void ArrayDAGGroup::execute_node_nd(DAGNode* node, PartitionImpl<N>* partition, 
                                 slice_rows = matmul_trans(ast_node) ? mr->size(1) : mr->size(0);
                             }
                         } else {
-                            // Fallback: use matrix global rows
+                            // Fallback: the whole matrix (trans: one result per column)
                             auto meta_it = dag_group->array_meta.find(mat_name);
                             if (meta_it != dag_group->array_meta.end())
-                                slice_rows = meta_it->second.global_shape[0];
+                                slice_rows =
+                                    meta_it->second.global_shape[matmul_trans(ast_node) ? 1 : 0];
                         }
 
 

@@ -1652,11 +1652,11 @@ def _matvec(mat_obj, vec):
 
 def _vecmat(vec, mat):
     """vec @ mat for a 2-D mat: MATMUL with the transpose flag, no transposed copy."""
+    if mat.shape[0] != vec.shape[0]:
+        raise ValueError(f"Shape mismatch for vecmat: ({vec.shape[0]},) @ {mat.shape}")
     if not (isinstance(mat, ArrayView) and all(st == 1 for st in mat.region.step)):
         mat = _unstrided(mat)
     vec = _unstrided(vec)
-    if mat.shape[0] != vec.shape[0]:
-        raise ValueError(f"Shape mismatch for vecmat: ({vec.shape[0]},) @ {mat.shape}")
     return nonfusible_op(
         mat,
         vec,
