@@ -29,6 +29,7 @@ _FULL_REGION_CACHE = {}
 _DEFERRED_ERRORS = []
 _DEFAULT_DTYPE = np.dtype("float64")
 _FULL_SLICE = slice(None)
+_MAX_DIM = 2**31 - 1  # int32 extents and leading dimensions (row-stepped matvec views)
 
 
 class _CallableInt(int):
